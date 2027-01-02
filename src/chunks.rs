@@ -146,11 +146,11 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
-use crate::{Consumer, CopyToUninit, Producer};
+use crate::{Consumer, Producer};
 
-// This is used in the documentation.
+// These are used in the documentation.
 #[allow(unused_imports)]
-use crate::RingBuffer;
+use crate::{CopyToUninit, RingBuffer};
 
 impl<T> Producer<T> {
     /// Returns `n` slots (initially containing their [`Default`] value) for writing.
@@ -285,12 +285,10 @@ impl<T: Copy> Producer<T> {
             slice.len()
         };
         let (pushed, remainder) = slice.split_at(slots);
-        // With MSRV 1.58, unwrap_unchecked() can be used.
-        match self.push_entire_slice(pushed) {
-            Ok(()) => {}
-            // SAFETY: The requested slots are available.
-            Err(_) => unsafe { core::hint::unreachable_unchecked() },
-        };
+        if !pushed.is_empty() {
+            // SAFETY: `slots` (> 0) available slots were verified above.
+            unsafe { self.push_slice_unchecked(pushed) };
+        }
         (pushed, remainder)
     }
 
@@ -305,15 +303,49 @@ impl<T: Copy> Producer<T> {
     /// If not enough free space is available in the ring buffer,
     /// a [`ChunkError`] with the available slots is returned.
     pub fn push_entire_slice(&mut self, slice: &[T]) -> Result<(), ChunkError> {
-        let mut chunk = self.write_chunk_uninit(slice.len())?;
-        let (one, two) = chunk.as_mut_slices();
-        let mid = one.len();
-        // NB: If slice.is_empty(), chunk will be empty as well and the following are no-ops:
-        slice[..mid].copy_to_uninit(one);
-        slice[mid..].copy_to_uninit(two);
-        // SAFETY: All slots have been initialized
-        unsafe { chunk.commit_all() };
+        let n = slice.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let tail = self.cached_tail.get();
+        if self.buffer.capacity - self.buffer.distance(self.cached_head.get(), tail) < n {
+            let head = self.buffer.head.load(Ordering::Acquire);
+            self.cached_head.set(head);
+            let slots = self.buffer.capacity - self.buffer.distance(head, tail);
+            if slots < n {
+                return Err(ChunkError::TooFewSlots(slots));
+            }
+        }
+        // SAFETY: At least `n` (> 0) slots are available.
+        unsafe { self.push_slice_unchecked(slice) };
         Ok(())
+    }
+
+    /// Copies `slice` into the ring buffer without checking available slots.
+    ///
+    /// # Safety
+    ///
+    /// At least `slice.len()` slots must be available and `slice` must not be empty.
+    unsafe fn push_slice_unchecked(&mut self, slice: &[T]) {
+        let n = slice.len();
+        let tail = self.cached_tail.get();
+        let collapsed_tail = self.buffer.collapse_position(tail);
+        let first_len = n.min(self.buffer.capacity - collapsed_tail);
+        let second_len = n - first_len;
+        let src_ptr = slice.as_ptr();
+        // SAFETY: `n` slots are available starting at `tail`, so both segments
+        // are in bounds and non-overlapping with `slice`.
+        unsafe {
+            src_ptr.copy_to_nonoverlapping(self.buffer.data_ptr.add(collapsed_tail), first_len);
+            if second_len != 0 {
+                src_ptr
+                    .add(first_len)
+                    .copy_to_nonoverlapping(self.buffer.data_ptr, second_len);
+            }
+        }
+        let new_tail = self.buffer.increment(tail, n);
+        self.buffer.tail.store(new_tail, Ordering::Release);
+        self.cached_tail.set(new_tail);
     }
 }
 
@@ -499,11 +531,12 @@ impl<T: Copy> Consumer<T> {
             slice.len()
         };
         let (buffer, remainder) = slice.split_at_mut(slots);
-        // With MSRV 1.58, unwrap_unchecked() can be used.
-        let popped = match self.pop_entire_slice_uninit(buffer) {
-            Ok(popped) => popped,
-            // SAFETY: The requested slots are available.
-            Err(_) => unsafe { core::hint::unreachable_unchecked() },
+        let popped = if !buffer.is_empty() {
+            // SAFETY: `slots` (> 0) available slots were verified above.
+            unsafe { self.pop_slice_uninit_unchecked(buffer) }
+        } else {
+            // SAFETY: An empty slice has no uninitialized elements.
+            unsafe { &mut *(buffer as *mut _ as *mut [_]) }
         };
         (popped, remainder)
     }
@@ -544,16 +577,57 @@ impl<T: Copy> Consumer<T> {
         &mut self,
         slice: &'a mut [MaybeUninit<T>],
     ) -> Result<&'a mut [T], ChunkError> {
-        let chunk = self.read_chunk(slice.len())?;
-        let (one, two) = chunk.as_slices();
-        let mid = one.len();
-        // NB: If slice.is_empty(), chunk will be empty as well and the following are no-ops:
-        one.copy_to_uninit(&mut slice[..mid]);
-        two.copy_to_uninit(&mut slice[mid..]);
-        chunk.commit_all();
-        // NB: This can be replaced by `assume_init_mut()` once stabilized:
+        let n = slice.len();
+        if n == 0 {
+            // SAFETY: An empty slice has no uninitialized elements.
+            return Ok(unsafe { &mut *(slice as *mut _ as *mut [_]) });
+        }
+        let head = self.cached_head.get();
+        if self.buffer.distance(head, self.cached_tail.get()) < n {
+            let tail = self.buffer.tail.load(Ordering::Acquire);
+            self.cached_tail.set(tail);
+            let slots = self.buffer.distance(head, tail);
+            if slots < n {
+                return Err(ChunkError::TooFewSlots(slots));
+            }
+        }
+        // SAFETY: At least `n` (> 0) slots are available.
+        Ok(unsafe { self.pop_slice_uninit_unchecked(slice) })
+    }
+
+    /// Copies `slice.len()` items from the ring buffer into `slice` without checking available slots.
+    ///
+    /// # Safety
+    ///
+    /// At least `slice.len()` slots must be available and `slice` must not be empty.
+    unsafe fn pop_slice_uninit_unchecked<'a>(
+        &mut self,
+        slice: &'a mut [MaybeUninit<T>],
+    ) -> &'a mut [T] {
+        let n = slice.len();
+        let head = self.cached_head.get();
+        let collapsed_head = self.buffer.collapse_position(head);
+        let first_len = n.min(self.buffer.capacity - collapsed_head);
+        let second_len = n - first_len;
+        let dst_ptr = slice.as_mut_ptr().cast();
+        // SAFETY: `n` initialized slots are available starting at `head`,
+        // so both segments are in bounds and non-overlapping with `slice`.
+        unsafe {
+            self.buffer
+                .data_ptr
+                .add(collapsed_head)
+                .copy_to_nonoverlapping(dst_ptr, first_len);
+            if second_len != 0 {
+                self.buffer
+                    .data_ptr
+                    .copy_to_nonoverlapping(dst_ptr.add(first_len), second_len);
+            }
+        }
+        let new_head = self.buffer.increment(head, n);
+        self.buffer.head.store(new_head, Ordering::Release);
+        self.cached_head.set(new_head);
         // SAFETY: The entire `slice` has been initialized above.
-        Ok(unsafe { &mut *(slice as *mut _ as *mut [_]) })
+        unsafe { &mut *(slice as *mut _ as *mut [_]) }
     }
 }
 
